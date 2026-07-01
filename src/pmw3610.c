@@ -17,6 +17,12 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(pmw3610, CONFIG_PMW3610_ALT_LOG_LEVEL);
 
+// Backoff (ms) before retrying a motion read that failed to clear the (level-
+// triggered) IRQ line. Long enough to break the busy IRQ/work livelock and let
+// the SPI bus / sensor recover, short enough to keep the pointer responsive once
+// reads succeed again.
+#define PMW3610_STUCK_IRQ_BACKOFF_MS 4
+
 //////// Sensor initialization steps definition //////////
 // init is done in non-blocking manner (i.e., async), a //
 // delayable work is defined for this purpose           //
@@ -514,10 +520,31 @@ static void pmw3610_gpio_callback(const struct device *gpiob, struct gpio_callba
     k_work_submit(&data->trigger_work);
 }
 
+static void pmw3610_retry_callback(struct k_work *work) {
+    struct k_work_delayable *work2 = (struct k_work_delayable *)work;
+    struct pixart_data *data = CONTAINER_OF(work2, struct pixart_data, retry_work);
+    // Re-run the read/report path. If the read now succeeds it clears the motion
+    // line and pmw3610_work_callback re-arms the IRQ; if it still fails, this
+    // backs off again. Bounds a stuck line to one read per backoff interval
+    // instead of an unbounded busy loop.
+    k_work_submit(&data->trigger_work);
+}
+
 static void pmw3610_work_callback(struct k_work *work) {
     struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, trigger_work);
     const struct device *dev = data->dev;
-    pmw3610_report_data(dev);
+
+    int err = pmw3610_report_data(dev);
+    if (err) {
+        // The motion burst read failed, so the level-triggered motion line was
+        // NOT cleared. Re-arming the IRQ now would re-fire immediately on the
+        // still-asserted line -> a tight IRQ/work livelock that pegs the CPU with
+        // no recovery (observed as an unresponsive half followed by a BLE
+        // supervision timeout / reboot). Back off and retry the read instead; the
+        // IRQ is re-armed only once a read succeeds and actually clears the line.
+        k_work_reschedule(&data->retry_work, K_MSEC(PMW3610_STUCK_IRQ_BACKOFF_MS));
+        return;
+    }
     pmw3610_set_interrupt(dev, true);
 }
 
@@ -574,6 +601,9 @@ static int pmw3610_init(const struct device *dev) {
 
     // init trigger handler work
     k_work_init(&data->trigger_work, pmw3610_work_callback);
+
+    // init backoff-retry work (used when a motion read fails to clear the IRQ line)
+    k_work_init_delayable(&data->retry_work, pmw3610_retry_callback);
 
     // init irq routine
     err = pmw3610_init_irq(dev);

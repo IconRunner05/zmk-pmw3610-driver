@@ -28,6 +28,7 @@ struct pixart_data {
 
     struct gpio_callback         irq_gpio_cb; // motion pin irq callback
     struct k_work                trigger_work; // realtrigger job
+    struct k_work_delayable      retry_work; // backoff retry when a motion read fails to clear the line
 
     struct k_work_delayable      init_work; // the work structure for delayable init steps
     int                          async_init_step;
