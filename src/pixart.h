@@ -29,6 +29,10 @@ struct pixart_data {
     struct gpio_callback         irq_gpio_cb; // motion pin irq callback
     struct k_work                trigger_work; // realtrigger job
     struct k_work_delayable      retry_work; // backoff retry when a motion read fails to clear the line
+    uint32_t                     read_err_count; // diagnostic: # of failed motion-burst reads (IRQ-storm trigger)
+    int64_t                      last_work_ms;   // uptime (ms) of the last trigger-work run, for storm detection
+    uint32_t                     work_in_tick;   // # of trigger-work runs within last_work_ms (fast-refire counter)
+    uint32_t                     storm_count;    // diagnostic: # of times a too-fast re-fire storm was throttled
 
     struct k_work_delayable      init_work; // the work structure for delayable init steps
     int                          async_init_step;

@@ -23,6 +23,11 @@ LOG_MODULE_REGISTER(pmw3610, CONFIG_PMW3610_ALT_LOG_LEVEL);
 // reads succeed again.
 #define PMW3610_STUCK_IRQ_BACKOFF_MS 4
 
+// Max trigger-work runs tolerated within a single 1ms uptime tick before the
+// motion IRQ is treated as storming. Any real sensor sample rate is <= ~1/ms, so
+// this leaves large headroom (~8 kHz) while still catching an unbounded re-fire.
+#define PMW3610_STORM_BURST_PER_MS 8
+
 //////// Sensor initialization steps definition //////////
 // init is done in non-blocking manner (i.e., async), a //
 // delayable work is defined for this purpose           //
@@ -542,9 +547,42 @@ static void pmw3610_work_callback(struct k_work *work) {
         // no recovery (observed as an unresponsive half followed by a BLE
         // supervision timeout / reboot). Back off and retry the read instead; the
         // IRQ is re-armed only once a read succeeds and actually clears the line.
+        //
+        // DIAGNOSTIC: this branch is the only claimed IRQ-storm trigger. Count it
+        // and warn (throttled) so a repro can PROVE or DISPROVE the theory: if the
+        // count stays 0 across a crash the failed-SPI-read hypothesis is wrong and
+        // the storm (if any) comes from an err==0 stuck line or elsewhere.
+        data->read_err_count++;
+        if (data->read_err_count == 1 || (data->read_err_count % 250) == 0) {
+            LOG_WRN("motion read failed (err %d); backing off; count=%u",
+                    err, data->read_err_count);
+        }
         k_work_reschedule(&data->retry_work, K_MSEC(PMW3610_STUCK_IRQ_BACKOFF_MS));
         return;
     }
+
+    // Storm guard for the err==0 case: a wedged sensor can keep the level line
+    // asserted while the burst read still succeeds, so re-arming re-fires the IRQ
+    // instantly with no error. A real sample rate is <= ~1 run/ms; many runs in a
+    // single 1ms tick means the line is re-firing far faster than physically
+    // possible -> back off instead of re-arming, same as the failed-read case.
+    int64_t now_ms = k_uptime_get();
+    if (now_ms == data->last_work_ms) {
+        if (++data->work_in_tick > PMW3610_STORM_BURST_PER_MS) {
+            data->work_in_tick = 0;
+            data->storm_count++;
+            if (data->storm_count == 1 || (data->storm_count % 250) == 0) {
+                LOG_WRN("motion IRQ re-firing too fast (err==0 stuck line?); "
+                        "throttling; count=%u", data->storm_count);
+            }
+            k_work_reschedule(&data->retry_work, K_MSEC(PMW3610_STUCK_IRQ_BACKOFF_MS));
+            return;
+        }
+    } else {
+        data->last_work_ms = now_ms;
+        data->work_in_tick = 0;
+    }
+
     pmw3610_set_interrupt(dev, true);
 }
 
