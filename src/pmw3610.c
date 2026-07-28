@@ -535,6 +535,34 @@ static void pmw3610_retry_callback(struct k_work *work) {
     k_work_submit(&data->trigger_work);
 }
 
+// Diagnostic: set to 0 to compile out the clock-gating probe below.
+#define PMW3610_DIAG_CLOCK_PROBE 1
+
+#if PMW3610_DIAG_CLOCK_PROBE
+// DIAGNOSTIC (confirm root cause): when a motion read has failed / the line is
+// stuck and we are about to back off, test whether REQUESTING the SPI clock
+// recovers it. The normal burst read (pmw3610_read -> spi_transceive_dt) does
+// NOT request the clock, whereas every register write (pmw3610_write) brackets
+// its op with SPI_CLK_ON_REQ. Theory: in a rest/downshift power state the sensor
+// gates its SPI clock, so a plain burst read returns garbage / never clears the
+// MOTION line -> the level-IRQ storm. If a clock-on read succeeds here where the
+// plain read did not, clock-gating is confirmed as the cause (and requesting the
+// clock is the real fix). Throttled to the same cadence as the backoff warning,
+// so it adds negligible SPI traffic. Mirrors pmw3610_write's proven clock
+// enable -> op -> disable sequence.
+static void pmw3610_diag_clock_probe(const struct device *dev, const char *why) {
+    uint8_t buf[PMW3610_BURST_SIZE];
+    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
+    k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
+    int err = pmw3610_read(dev, PMW3610_REG_MOTION_BURST, buf, PMW3610_BURST_SIZE);
+    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
+    LOG_WRN("CLOCKPROBE(%s): clock-on read err=%d motion=0x%02x -> %s",
+            why, err, buf[0],
+            err == 0 ? "clock-on read RECOVERED (clock-gating CONFIRMED as cause)"
+                     : "still failing (clock-gating NOT the cause)");
+}
+#endif
+
 static void pmw3610_work_callback(struct k_work *work) {
     struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, trigger_work);
     const struct device *dev = data->dev;
@@ -556,6 +584,9 @@ static void pmw3610_work_callback(struct k_work *work) {
         if (data->read_err_count == 1 || (data->read_err_count % 250) == 0) {
             LOG_WRN("motion read failed (err %d); backing off; count=%u",
                     err, data->read_err_count);
+#if PMW3610_DIAG_CLOCK_PROBE
+            pmw3610_diag_clock_probe(dev, "read-fail");
+#endif
         }
         k_work_reschedule(&data->retry_work, K_MSEC(PMW3610_STUCK_IRQ_BACKOFF_MS));
         return;
@@ -574,6 +605,9 @@ static void pmw3610_work_callback(struct k_work *work) {
             if (data->storm_count == 1 || (data->storm_count % 250) == 0) {
                 LOG_WRN("motion IRQ re-firing too fast (err==0 stuck line?); "
                         "throttling; count=%u", data->storm_count);
+#if PMW3610_DIAG_CLOCK_PROBE
+                pmw3610_diag_clock_probe(dev, "err0-stuck");
+#endif
             }
             k_work_reschedule(&data->retry_work, K_MSEC(PMW3610_STUCK_IRQ_BACKOFF_MS));
             return;
