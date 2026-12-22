@@ -25,6 +25,7 @@ struct pixart_data {
     int64_t                      last_rpt_time;
 #endif
     bool                         sw_smart_flag; // for pmw3610 smart algorithm
+    atomic_t                     discard_next_frame; // set on idle->active wake
 
     struct gpio_callback         irq_gpio_cb; // motion pin irq callback
     struct k_work                trigger_work; // realtrigger job
