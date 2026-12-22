@@ -440,7 +440,13 @@ static int pmw3610_report_data(const struct device *dev) {
     if (err) {
         return err;
     }
-    // LOG_HEXDUMP_DBG(buf, PMW3610_BURST_SIZE, "buf");
+    LOG_HEXDUMP_DBG(buf, PMW3610_BURST_SIZE, "burst");
+
+    // Delta registers are only valid when the sensor flags a motion frame
+    // (matches Zephyr's upstream pmw3610 driver).
+    if (!(buf[PMW3610_MOTION_POS] & PMW3610_MOTION_STATUS_MOTION)) {
+        return 0;
+    }
 
 // 12-bit two's complement value to int16_t
 // adapted from https://stackoverflow.com/questions/70802306/convert-a-12-bit-signed-number-in-c
@@ -462,6 +468,15 @@ static int pmw3610_report_data(const struct device *dev) {
         data->sw_smart_flag = true;
     }
 #endif
+
+    // The first frame after leaving REST carries a delta integrated across
+    // slow REST samples, not real ball travel; reading the burst cleared it.
+    if (atomic_cas(&data->discard_next_frame, 1, 0)) {
+        LOG_DBG("discard wake frame x/y: %d/%d", x, y);
+        data->dx = 0;
+        data->dy = 0;
+        return 0;
+    }
 
 #if CONFIG_PMW3610_ALT_REPORT_INTERVAL_MIN > 0
     // purge accumulated delta, if last sampled had not been reported on last report tick
@@ -564,6 +579,7 @@ static int pmw3610_init(const struct device *dev) {
     data->dev = dev;
     data->dx = 0;
     data->dy = 0;
+    atomic_set(&data->discard_next_frame, 0);
 #if CONFIG_PMW3610_ALT_REPORT_INTERVAL_MIN > 0
     data->last_smp_time = 0;
     data->last_rpt_time = 0;
@@ -704,6 +720,10 @@ static int on_activity_state(const zmk_event_t *eh) {
 
     bool enable = state_ev->state == ZMK_ACTIVITY_ACTIVE ? 1 : 0;
     for (size_t i = 0; i < ARRAY_SIZE(pmw3610_devs); i++) {
+        if (enable) {
+            struct pixart_data *data = pmw3610_devs[i]->data;
+            atomic_set(&data->discard_next_frame, 1);
+        }
         pmw3610_set_performance(pmw3610_devs[i], enable);
     }
 
